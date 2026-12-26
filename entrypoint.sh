@@ -175,10 +175,10 @@ USE_SINGLEPLAYER_SETTINGS="${USE_SINGLEPLAYER_SETTINGS:-false}"
 
 # --------------------------- 模组 -------------------------------------------
 # 默认模组（列表顺序 = 加载顺序）：
-#   761535755   物品叠加（Ultra Stacks）—— 叠加/大修类模组放最前面，避免被内容模组盖掉
-#   817096835   野人模组（Extinction Core / 起源2 灭绝野人）
+#   761535755   物品叠加（Ultra Stacks）
+#   817096835   野人模组（Extinction Core，放在加载列表首位）
 #   1404697612  A镜（Awesome SpyGlass!）
-DEFAULT_MODS="${DEFAULT_MODS:-761535755,817096835,1404697612}"
+DEFAULT_MODS="${DEFAULT_MODS:-817096835,761535755,1404697612}"
 ENABLE_DEFAULT_MODS="${ENABLE_DEFAULT_MODS:-true}"   # 是否加载上面三个默认模组
 EXTRA_MODS="${EXTRA_MODS:-}"                         # 追加模组，逗号或空格分隔
 MODS="${MODS:-}"                                     # 完全自定义：设置后忽略默认模组与 EXTRA_MODS
@@ -553,68 +553,36 @@ build_mod_list() {
   fi
 }
 
-# 下载并挂接模组
+# 下载并安装创意工坊模组
 install_mods() {
-  if [ -z "$ACTIVE_MODS" ]; then
-    log "未配置任何模组，跳过模组下载"
-    return 0
-  fi
-  log "需要处理的模组：${ACTIVE_MODS}"
-  local id src dst
+  local mode="${1:-}" id src result failed=0
+  [ -n "$ACTIVE_MODS" ] || return 0
+  log "需要处理的模组：$ACTIVE_MODS"
   for id in "${ACTIVE_MOD_ARRAY[@]}"; do
-    if src="$(locate_mod_src "$id")" && ! is_true "$MOD_UPDATE"; then
-      log "模组 ${id} 已存在（${src}），MOD_UPDATE=false 跳过更新"
-    else
-      log "下载/更新模组 ${id} …（大型模组可能几百 MB ~ 数 GB，首次下载请耐心等待）"
-      local -a mod_login=()
-      mapfile -t mod_login < <(steam_login_args)
-      steamcmd_run "${mod_login[@]}" +workshop_download_item "$WORKSHOP_APP_ID" "$id" validate +quit \
-        || warn "模组 ${id} 下载失败（可能是体积大导致网络超时、已下架或需要登录），稍后重试或改用 MODS 精简列表"
-    fi
-
-    dst="${MODS_DIR}/${id}"
-    if ! src="$(locate_mod_src "$id")"; then
-      warn "模组 ${id} 未下载成功，服务端启动时会尝试自动补下（-automanagedmods）"
-      continue
-    fi
-    log "模组 ${id} 来源：${src}"
-
-    # 先装到临时目录，确认完整后再原子替换；避免半成品目录导致模组加载失败
-    tmp="${MODS_DIR}/.installing_${id}"
-    rm -rf "$tmp" "$dst.disabled" 2>/dev/null || true
-    local mode="${MOD_LINK_MODE:-auto}" label="" deployed=0
-    case "$mode" in
-      symlink)
-        label="符号链接"
-        ln -s "$src" "$tmp" 2>/dev/null && deployed=1 ;;
-      copy)
-        label="复制"
-        cp -a "$src" "$tmp" 2>/dev/null && deployed=1 ;;
-      *)
-        # auto：同卷用硬链接（零额外占用），跨卷直接复制
-        if [ "$(stat -c %d "$src" 2>/dev/null)" = "$(stat -c %d "$MODS_DIR" 2>/dev/null)" ] \
-           && cp -al "$src" "$tmp" 2>/dev/null; then
-          label="硬链接"
-          deployed=1
-        else
-          rm -rf "$tmp"
-          label="复制"
-          cp -a "$src" "$tmp" 2>/dev/null && deployed=1
-        fi ;;
-    esac
-
-    if [ "$deployed" = "1" ] && [ -e "$tmp" ]; then
-      rm -rf "$dst"
-      if mv "$tmp" "$dst" 2>/dev/null; then
-        ok "模组 ${id} 已就绪（${label}）-> ${dst}"
-      else
-        rm -rf "$tmp"; warn "模组 ${id} 部署到 ${dst} 失败"
+    if [ "$mode" != "offline" ]; then
+      if is_true "$MOD_UPDATE" || ! locate_mod_src "$id" >/dev/null; then
+        local -a mod_login=()
+        mapfile -t mod_login < <(steam_login_args)
+        steamcmd_run "${mod_login[@]}" +workshop_download_item "$WORKSHOP_APP_ID" "$id" validate +quit \
+          || warn "Workshop download failed for $id; checking local cache"
       fi
+    fi
+    if src="$(locate_mod_src "$id")"; then
+      if result="$(python3 /usr/local/libexec/install-workshop-mod.py \
+           "$src" "$MODS_DIR" "$id" "${MOD_LINK_MODE:-auto}")"; then
+        ok "Workshop mod $id: $result"
+      else
+        err "Workshop mod $id could not be deployed"
+        failed=1
+      fi
+    elif [ -d "$MODS_DIR/$id" ] && [ -s "$MODS_DIR/$id.mod" ]; then
+      log "Workshop mod $id: using installed files"
     else
-      rm -rf "$tmp"
-      warn "模组 ${id} 部署失败（磁盘空间或权限不足？）"
+      err "Workshop mod $id has no cache or installed files"
+      failed=1
     fi
   done
+  return "$failed"
 }
 
 # =============================================================================
@@ -708,6 +676,7 @@ write_game_user_settings() {
     printf 'QueryPort=%s\n' "$QUERY_PORT"
     printf 'RCONEnabled=%s\n' "$(is_true "$RCON_ENABLED" && echo True || echo False)"
     printf 'RCONPort=%s\n' "$RCON_PORT"
+    [ -z "$ACTIVE_MODS" ] || printf 'ActiveMods=%s\n' "$ACTIVE_MODS"
     printf 'MaxPlayers=%s\n' "$MAX_PLAYERS"
     printf 'ServerPVE=%s\n' "$(is_true "$SERVER_PVE" && echo True || echo False)"
     printf 'ServerHardcore=%s\n' "$(is_true "$SERVER_HARDCORE" && echo True || echo False)"
@@ -1056,8 +1025,8 @@ launch_server() {
     [ -n "$_extra_url" ] && url+="?${_extra_url}"
   fi
 
-  local -a args=("$url" "-server" "-log" "-automanagedmods")
-  [ -n "$ACTIVE_MODS" ] && args+=("-mods=${ACTIVE_MODS}")
+  [ -z "$ACTIVE_MODS" ] || url+="?GameModIds=${ACTIVE_MODS}"
+  local -a args=("$url" "-server" "-log")
   is_true "$BATTLEYE_ENABLED" || args+=("-NoBattlEye")
   if [ -n "$CLUSTER_ID" ]; then
     args+=("-clusterid=${CLUSTER_ID}" "-ClusterDirOverride=${CLUSTER_DIR_OVERRIDE}" "-NoTransferFromFiltering")
@@ -1127,7 +1096,9 @@ do_start() {
     else
       log "服务端已存在（buildid=$(server_version)），AUTO_UPDATE=false 跳过更新"
     fi
-    install_mods
+    install_mods || die "Configured Workshop mods could not be deployed"
+  else
+    install_mods offline || die "Configured Workshop mods could not be deployed offline"
   fi
 
   launch_server
@@ -1138,9 +1109,9 @@ main() {
   case "$cmd" in
     start)   do_start ;;
     install|update)
-      ensure_dirs; warn_if_proxy; build_mod_list; ensure_steamcmd; install_server; install_mods; ok "安装/更新完成" ;;
+      ensure_dirs; warn_if_proxy; build_mod_list; ensure_steamcmd; install_server; install_mods && ok "安装/更新完成" ;;
     install-mods|mods-install)
-      ensure_dirs; warn_if_proxy; build_mod_list; ensure_steamcmd; install_mods; ok "模组处理完成" ;;
+      ensure_dirs; warn_if_proxy; build_mod_list; ensure_steamcmd; install_mods && ok "模组处理完成" ;;
     render)
       build_mod_list; render_configs ;;
     backup)  do_backup ;;

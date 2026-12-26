@@ -68,6 +68,11 @@ RUN mkdir -p "${STEAMCMD_DIR}" \
 # -----------------------------------------------------------------------------
 RUN mkdir -p "${ARK_SERVER_DIR}" "${BACKUP_DIR}" "${USER_CONFIG_DIR}"
 
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY tools/install-workshop-mod.py /usr/local/libexec/install-workshop-mod.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 # 兜底处理：Windows 下克隆项目时 Git 的 core.autocrlf=true 会把 entrypoint.sh
 # 的 LF 自动转成 CRLF，导致容器内 shebang 变成 "#!/usr/bin/env bash\r"，
